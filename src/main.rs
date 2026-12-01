@@ -55,12 +55,12 @@ enum Commands {
 
 #[derive(Debug, Clone, clap::Args)]
 struct ServeArgs {
-    /// Address to listen on. Keep it on loopback and expose it with
-    /// `tailscale serve`, Tailscale Funnel or a Cloudflare Tunnel.
-    #[arg(long, env = "EGO_BRIDGE_LISTEN", default_value = "127.0.0.1:8787")]
-    listen: SocketAddr,
-    /// The host's ego-browser. Default: `ego-browser` on PATH, then
-    /// ~/.local/bin/ego-browser.
+    /// Address to listen on. Defaults to settings.json, or 0.0.0.0:8787.
+    /// Keep it on loopback and expose it with a tunnel when remote access is
+    /// not already protected by a trusted private network.
+    #[arg(long, env = "EGO_BRIDGE_LISTEN")]
+    listen: Option<SocketAddr>,
+    /// The host's ego-browser. Default: PATH, then the ego lite per-user CLI.
     #[arg(long, env = "EGO_BROWSER_BIN")]
     ego_browser: Option<PathBuf>,
     /// Extra Host header to accept, such as `mac.example.ts.net`. Repeatable.
@@ -70,6 +70,10 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     allowed_hosts: Vec<String>,
+    /// Accept `?token=...` as a fallback when no Authorization header is present.
+    /// Opt-in because query strings are commonly written to logs and history.
+    #[arg(long, env = "EGO_BRIDGE_ALLOW_QUERY_TOKEN", default_value_t = false)]
+    allow_query_token: bool,
     /// Scripts that may run at the same time.
     #[arg(long, default_value_t = 4)]
     max_concurrent_runs: usize,
@@ -108,6 +112,26 @@ enum ServiceCommand {
     Uninstall,
 }
 
+#[cfg(windows)]
+const EGO_BROWSER_BIN: &str = "ego-browser.exe";
+#[cfg(not(windows))]
+const EGO_BROWSER_BIN: &str = "ego-browser";
+
+#[cfg(windows)]
+fn default_ego_browser_local() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").map(|home| {
+        PathBuf::from(home)
+            .join(".local/share/ego/active_version_dir")
+            .join(EGO_BROWSER_BIN)
+    })
+}
+
+#[cfg(not(windows))]
+fn default_ego_browser_local() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/bin").join(EGO_BROWSER_BIN))
+}
+
 fn find_ego_browser() -> anyhow::Result<PathBuf> {
     let me = std::env::current_exe()
         .ok()
@@ -116,11 +140,9 @@ fn find_ego_browser() -> anyhow::Result<PathBuf> {
         .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
         .unwrap_or_default()
         .into_iter()
-        .map(|dir| dir.join("ego-browser"));
-    let local =
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/ego-browser"));
+        .map(|dir| dir.join(EGO_BROWSER_BIN));
     on_path
-        .chain(local)
+        .chain(default_ego_browser_local())
         .filter(|candidate| candidate.is_file())
         // Never pick this binary when it is linked as `ego-browser`.
         .find(|candidate| candidate.canonicalize().ok() != me)
@@ -136,11 +158,13 @@ fn serve_options(args: &ServeArgs, home: PathBuf) -> anyhow::Result<ServeOptions
         Some(path) => path.clone(),
         None => find_ego_browser()?,
     };
+    let settings = config::load_settings(&home)?;
     Ok(ServeOptions {
-        listen: args.listen,
+        listen: args.listen.unwrap_or(settings.listen),
         home,
         ego_browser,
         allowed_hosts: args.allowed_hosts.clone(),
+        allow_query_token: args.allow_query_token,
         max_concurrent_runs: args.max_concurrent_runs,
         default_timeout: args.default_timeout,
         max_timeout: args.max_timeout,
@@ -153,10 +177,10 @@ fn serve_options(args: &ServeArgs, home: PathBuf) -> anyhow::Result<ServeOptions
 
 /// Serve flags for the LaunchAgent, with ego-browser resolved now because
 /// launchd starts with a minimal PATH.
-fn service_args(args: &ServeArgs, ego_browser: &Path) -> Vec<String> {
+fn service_args(args: &ServeArgs, ego_browser: &Path, listen: SocketAddr) -> Vec<String> {
     let mut out = vec![
         "--listen".to_owned(),
-        args.listen.to_string(),
+        listen.to_string(),
         "--ego-browser".to_owned(),
         ego_browser.to_string_lossy().into_owned(),
         "--max-concurrent-runs".to_owned(),
@@ -175,6 +199,9 @@ fn service_args(args: &ServeArgs, ego_browser: &Path) -> Vec<String> {
     for host in &args.allowed_hosts {
         out.push("--allowed-host".to_owned());
         out.push(host.clone());
+    }
+    if args.allow_query_token {
+        out.push("--allow-query-token".to_owned());
     }
     out
 }
@@ -246,7 +273,11 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             let options = serve_options(&args, home.clone())?;
             std::fs::create_dir_all(&home)?;
             let log = home.join("serve.log");
-            let path = service::install(&service_args(&args, &options.ego_browser), &home, &log)?;
+            let path = service::install(
+                &service_args(&args, &options.ego_browser, options.listen),
+                &home,
+                &log,
+            )?;
             eprintln!("Installed {} (logs: {}).", path.display(), log.display());
         }
         Commands::Service(ServiceCommand::Uninstall) => {
@@ -261,9 +292,10 @@ fn invoked_as_ego_browser() -> bool {
     std::env::args_os()
         .next()
         .and_then(|arg0| {
-            Path::new(&arg0)
-                .file_name()
-                .map(|name| name == "ego-browser")
+            Path::new(&arg0).file_name().map(|name| {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                name == "ego-browser" || name == "ego-browser.exe"
+            })
         })
         .unwrap_or(false)
 }

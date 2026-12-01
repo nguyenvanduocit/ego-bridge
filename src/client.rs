@@ -483,6 +483,9 @@ mod tests {
         );
     }
 
+    // This attachment protocol currently maps POSIX caller paths. Windows
+    // client paths are not supported, so exercise it only on Unix clients.
+    #[cfg(unix)]
     #[test]
     fn attaches_existing_files_dirs_and_parents_of_new_files()
     -> Result<(), Box<dyn std::error::Error>> {

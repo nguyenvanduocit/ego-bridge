@@ -2,10 +2,10 @@
 
 ## Intent
 
-ego lite runs on one Mac, and its `ego-browser` CLI reaches the app over Mach
-IPC (`bootstrap_look_up`), which cannot leave that machine. Agents on other
-machines, often on other networks, should be able to use that browser with as
-little difference as possible, so they need no extra instructions.
+ego lite runs on one Mac or Windows PC, and its `ego-browser` CLI reaches the app
+over local IPC, which cannot leave that machine. Agents on other machines, often
+on other networks, should be able to use that browser with as little difference
+as possible, so they need no extra instructions.
 
 ## Goals
 
@@ -27,8 +27,8 @@ little difference as possible, so they need no extra instructions.
 One Rust binary, `ego-bridge`:
 
 - `serve`: axum + rmcp Streamable HTTP server at `/mcp`, bearer auth layer,
-  `/healthz`. Runs as a LaunchAgent in the Aqua session (Mach IPC to ego lite
-  only works from the logged-in GUI session).
+  `/healthz`. Runs as a LaunchAgent in the Aqua session on macOS, or in the
+  foreground in a normal, non-elevated interactive terminal on Windows.
 - client: invoked as `ego-browser` (argv[0]) or `ego-bridge client`. Parses the
   ego-browser command line, calls the matching MCP tool, writes returned files,
   replays stdout/stderr and the exit code.
@@ -70,14 +70,36 @@ Per run, the host creates `runs/<id>/fs/` (the mirror) and maps caller path
 4. Host: return every new or changed file (by SHA-256 against what was
    uploaded), within the output cap, then delete the run folder.
 
+## Setup page and query credentials
+
+`GET /setup` is an unauthenticated HTML page because it reveals no credential by
+itself. It shows the request-derived MCP endpoint and a complete `mcpServers`
+JSON object with `<TOKEN>` as the placeholder.
+
+When the setup request carries a valid Authorization header, or a valid query
+token on a server started with `--allow-query-token`, the page includes that
+token in the generated snippets. The response sets `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`, and a restrictive CSP.
+
+An authenticated setup page can also submit `POST /setup/settings` to persist
+the next listen address in `settings.json`. The default is `0.0.0.0:8787`; a CLI
+`--listen` value overrides the file. Rebinding is deliberately not live: the
+operator restarts the process after saving.
+
+Query credentials are opt-in. Authentication prefers the Authorization header;
+a present but invalid header does not fall back to the query string. Duplicate
+`token` parameters fail closed. The server warns at startup when query tokens
+are enabled because URLs commonly reach proxy and history logs.
+
 ## Run lifecycle
 
 - A run slot (`--max-concurrent-runs`) is taken before the mirror is written,
   so queued requests cost no disk.
 - `ego-browser` runs as the leader of its own process group. When the run ends
   (exit, time limit, or cancellation) the whole group is killed with
-  `killpg`, so background processes cannot outlive it or hold its pipes. Output
-  is then read for at most two more seconds, for processes that left the group.
+  `killpg` on Unix and `taskkill /T /F` on Windows, so child processes cannot
+  outlive it or hold its pipes. Output is then read for at most two more seconds,
+  for processes that left the group.
 - The MCP endpoint is stateless (no sessions): rmcp cancels a request when its
   client disconnects only in that mode, and the run is cancelled with it
   (exit code 130).

@@ -2,9 +2,30 @@
 
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8787";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSettings {
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+        }
+    }
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8787))
+}
 
 pub const HOME_ENV: &str = "EGO_BRIDGE_HOME";
 pub const URL_ENV: &str = "EGO_BRIDGE_URL";
@@ -15,6 +36,12 @@ pub fn home_dir() -> io::Result<PathBuf> {
     if let Some(home) = std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(home));
     }
+    #[cfg(windows)]
+    let user_home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "USERPROFILE is not set"))?;
+    #[cfg(not(windows))]
     let user_home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
@@ -35,6 +62,34 @@ pub fn runs_dir(home: &Path) -> PathBuf {
 
 pub fn client_config_path(home: &Path) -> PathBuf {
     home.join("client.json")
+}
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join("settings.json")
+}
+
+pub fn load_settings(home: &Path) -> io::Result<HostSettings> {
+    let path = settings_path(home);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("parse {}: {err}", path.display()),
+            )
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(HostSettings::default()),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn save_settings(home: &Path, settings: &HostSettings) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("serialize settings: {err}"),
+        )
+    })?;
+    write_private(&settings_path(home), &bytes)
 }
 
 /// How a client reaches its bridge.
@@ -129,4 +184,25 @@ pub fn restrict_file(_path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 pub fn restrict_dir(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_defaults_to_all_interfaces_and_round_trips() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        assert_eq!(
+            load_settings(temp.path())?.listen.to_string(),
+            DEFAULT_LISTEN
+        );
+
+        let settings = HostSettings {
+            listen: SocketAddr::from(([10, 1, 1, 6], 8787)),
+        };
+        save_settings(temp.path(), &settings)?;
+        assert_eq!(load_settings(temp.path())?, settings);
+        Ok(())
+    }
 }

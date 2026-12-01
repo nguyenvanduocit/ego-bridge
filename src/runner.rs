@@ -156,9 +156,16 @@ pub fn has_static_imports(script: &str) -> bool {
 
 /// `file://` URL for an absolute path.
 pub fn file_url(path: &Path) -> String {
-    let mut url = String::from("file://");
-    for byte in path.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let mut url = if path.starts_with("//") {
+        String::from("file:")
+    } else if path.starts_with('/') {
+        String::from("file://")
+    } else {
+        String::from("file:///")
+    };
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
             url.push(char::from(byte));
         } else {
             url.push_str(&format!("%{byte:02X}"));
@@ -333,8 +340,8 @@ impl EgoBrowser {
     }
 }
 
-/// Kill every process in the group led by `leader`. Errors mean the group is
-/// already gone.
+/// Kill the run's process group (Unix) or process tree (Windows). Errors mean
+/// the processes are already gone.
 #[cfg(unix)]
 fn kill_group(leader: Option<u32>) {
     let pid = leader
@@ -345,7 +352,18 @@ fn kill_group(leader: Option<u32>) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_group(leader: Option<u32>) {
+    if let Some(pid) = leader {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_group(_leader: Option<u32>) {}
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
@@ -477,6 +495,22 @@ mod tests {
         );
         assert!(!stdin.contains("node:fs"));
         Ok(())
+    }
+
+    #[test]
+    fn file_urls_support_unix_and_windows_paths() {
+        assert_eq!(
+            file_url(Path::new("/runs/my script.mjs")),
+            "file:///runs/my%20script.mjs"
+        );
+        assert_eq!(
+            file_url(Path::new(r"C:\runs\my script.mjs")),
+            "file:///C:/runs/my%20script.mjs"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\server\share\script.mjs")),
+            "file://server/share/script.mjs"
+        );
     }
 
     #[test]

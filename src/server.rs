@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Json;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
@@ -47,6 +48,9 @@ pub struct ServeOptions {
     pub ego_browser: PathBuf,
     /// Extra `Host` header values to accept (for example the tailnet name).
     pub allowed_hosts: Vec<String>,
+    /// Accept a query-string token when no Authorization header is present.
+    /// Disabled by default because URLs leak into logs and history.
+    pub allow_query_token: bool,
     pub max_concurrent_runs: usize,
     pub default_timeout: Duration,
     pub max_timeout: Duration,
@@ -58,6 +62,13 @@ pub struct ServeOptions {
 /// The authenticated client, placed in request extensions by the auth layer.
 #[derive(Debug, Clone)]
 pub struct ClientIdentity(pub String);
+
+#[derive(Debug, Clone)]
+struct AuthState {
+    tokens: TokenStore,
+    allow_query_token: bool,
+    home: PathBuf,
+}
 
 #[derive(Debug)]
 struct Shared {
@@ -422,21 +433,15 @@ impl ServerHandler for Bridge {
 }
 
 async fn require_token(
-    State(tokens): State<TokenStore>,
+    State(auth): State<AuthState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned);
-    let Some(token) = presented else {
+    let Some(token) = presented_token(request.headers(), request.uri(), auth.allow_query_token)
+    else {
         return unauthorized();
     };
+    let tokens = auth.tokens;
     let lookup = tokio::task::spawn_blocking(move || tokens.authenticate(&token)).await;
     match lookup {
         Ok(Ok(Some(name))) => {
@@ -462,6 +467,319 @@ fn unauthorized() -> Response {
         "missing or invalid bearer token\n",
     )
         .into_response()
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// One unambiguous `token` query parameter. Duplicate or empty values fail
+/// closed rather than guessing which one the caller meant.
+fn query_token(uri: &Uri) -> Option<String> {
+    let values: Vec<String> = url::form_urlencoded::parse(uri.query()?.as_bytes())
+        .filter(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    let [token] = values.as_slice() else {
+        return None;
+    };
+    (!token.is_empty()).then(|| token.clone())
+}
+
+/// An Authorization header, even an invalid one, suppresses query fallback so
+/// a bad header cannot silently become a valid URL credential.
+fn presented_token(headers: &HeaderMap, uri: &Uri, allow_query_token: bool) -> Option<String> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return bearer_token(headers);
+    }
+    if allow_query_token {
+        return query_token(uri);
+    }
+    None
+}
+
+async fn token_is_valid(auth: &AuthState, token: &str) -> bool {
+    let tokens = auth.tokens.clone();
+    let token = token.to_owned();
+    match tokio::task::spawn_blocking(move || tokens.authenticate(&token)).await {
+        Ok(Ok(Some(_))) => true,
+        Ok(Ok(None)) => false,
+        Ok(Err(err)) => {
+            tracing::error!(%err, "read token store");
+            false
+        }
+        Err(err) => {
+            tracing::error!(%err, "token lookup task");
+            false
+        }
+    }
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn request_origin(headers: &HeaderMap) -> String {
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| matches!(*value, "http" | "https"))
+        .unwrap_or("http");
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("localhost");
+    format!("{scheme}://{host}")
+}
+
+fn setup_json(endpoint: &str, token: Option<&str>, query_token: bool) -> (String, Option<String>) {
+    let token = token.unwrap_or("<TOKEN>");
+    let header_json = serde_json::json!({
+        "mcpServers": {
+            "ego-bridge": {
+                "url": endpoint,
+                "headers": { "Authorization": format!("Bearer {token}") },
+                "deferred": true
+            }
+        }
+    });
+    let query_json = query_token.then(|| {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", token)
+            .finish();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "ego-bridge": {
+                    "url": format!("{endpoint}?{encoded}"),
+                    "deferred": true
+                }
+            }
+        }))
+        .unwrap_or_default()
+    });
+    (
+        serde_json::to_string_pretty(&header_json).unwrap_or_default(),
+        query_json,
+    )
+}
+
+const SETUP_TEMPLATE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ego-bridge MCP setup</title>
+  <style>
+    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { max-width: 960px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.5; }
+    h1, h2 { line-height: 1.2; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    code { overflow-wrap: anywhere; }
+    .card { border: 1px solid #8886; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    .row { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+    pre { overflow-x: auto; padding: .75rem; border-radius: 8px; background: #8881; }
+    button { cursor: pointer; border: 1px solid #8888; border-radius: 6px; padding: .35rem .65rem; background: transparent; color: inherit; }
+    input { min-width: 14rem; padding: .35rem .5rem; border: 1px solid #8888; border-radius: 6px; background: transparent; color: inherit; }
+    .warn { border-color: #d97706; }
+    .muted { opacity: .75; }
+  </style>
+</head>
+<body>
+  <h1>ego-bridge MCP setup</h1>
+  <p>Add this endpoint to a Streamable HTTP MCP client. The endpoint is shown without a token; use one of the snippets below.</p>
+
+  <section class="card">
+    <h2>MCP endpoint</h2>
+    <div class="row"><code id="endpoint">__ENDPOINT__</code><button data-copy="endpoint">Copy URL</button></div>
+    <p class="muted">__TOKEN_STATUS__</p>
+  </section>
+
+  <section class="card">
+    <h2>Host settings</h2>
+    <p>Listen address for the next server start. A CLI <code>--listen</code> value still overrides this file.</p>
+    <div class="row">
+      <label for="listen">Listen</label>
+      <input id="listen" value="__CONFIGURED_LISTEN__" spellcheck="false">
+      <button id="save-listen" type="button">Save</button>
+      <span id="settings-status" class="muted"></span>
+    </div>
+    <p class="muted">Restart the bridge after saving. Binding 0.0.0.0 exposes every interface; use a firewall, private network, or tunnel.</p>
+  </section>
+
+  __QUERY_SECTION__
+
+  <section class="card">
+    <h2>Kimi / generic JSON</h2>
+    <p>Kimi: run <code>/mcp-config</code>, choose HTTP, and use the endpoint and Authorization header above. Or merge this entry into the client's <code>mcpServers</code>. Kimi accepts the optional <code>deferred</code> field.</p>
+    <button data-copy="header-json">Copy JSON</button>
+    <pre id="header-json">__HEADER_JSON__</pre>
+  </section>
+
+  <script>
+    const authToken = __TOKEN_LITERAL__;
+    async function copyText(text) {
+      if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    for (const button of document.querySelectorAll('button[data-copy]')) {
+      button.addEventListener('click', async () => {
+        const target = document.getElementById(button.dataset.copy);
+        if (!target) return;
+        await copyText(target.textContent);
+        const old = button.textContent;
+        button.textContent = 'Copied';
+        setTimeout(() => { button.textContent = old; }, 1200);
+      });
+    }
+
+    const saveListen = document.getElementById('save-listen');
+    const listenInput = document.getElementById('listen');
+    const settingsStatus = document.getElementById('settings-status');
+    if (!authToken) {
+      saveListen.disabled = true;
+      settingsStatus.textContent = 'Authenticate this page to edit settings.';
+    }
+    saveListen.addEventListener('click', async () => {
+      settingsStatus.textContent = 'Saving…';
+      try {
+        const response = await fetch('/setup/settings', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'authorization': `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ listen: listenInput.value.trim() }),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+        settingsStatus.textContent = `Saved ${result.listen}; restart the bridge to apply.`;
+      } catch (error) {
+        settingsStatus.textContent = `Save failed: ${error.message}`;
+      }
+    });
+  </script>
+</body>
+</html>
+"#;
+
+async fn save_settings(
+    State(auth): State<AuthState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(settings): Json<config::HostSettings>,
+) -> Response {
+    let Some(token) = presented_token(&headers, &uri, auth.allow_query_token) else {
+        return unauthorized();
+    };
+    if !token_is_valid(&auth, &token).await {
+        return unauthorized();
+    }
+    if settings.listen.port() == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "listen port must not be 0" })),
+        )
+            .into_response();
+    }
+    if let Err(err) = config::save_settings(&auth.home, &settings) {
+        tracing::error!(%err, "save host settings");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "failed to save settings" })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "saved": true,
+        "listen": settings.listen,
+        "restart_required": true
+    }))
+    .into_response()
+}
+
+async fn setup_page(State(auth): State<AuthState>, request: Request) -> Response {
+    let mut authenticated_token = None;
+    if let Some(token) = presented_token(request.headers(), request.uri(), auth.allow_query_token)
+        && token_is_valid(&auth, &token).await
+    {
+        authenticated_token = Some(token);
+    }
+
+    let endpoint = format!("{}/mcp", request_origin(request.headers()));
+    let configured_listen = config::load_settings(&auth.home)
+        .unwrap_or_default()
+        .listen;
+    let actual_token = authenticated_token.as_deref();
+    let (header_json, query_json) = setup_json(&endpoint, actual_token, auth.allow_query_token);
+    let token_status = if actual_token.is_some() {
+        "This request is authenticated, so the snippets include the presented token."
+    } else if auth.allow_query_token {
+        "Open this page as /setup?token=... to fill the token automatically."
+    } else {
+        "Create a token with `ego-bridge token add <name>` and replace <TOKEN> in the snippet."
+    };
+    let query_section = query_json.map_or_else(String::new, |json| {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", actual_token.unwrap_or("<TOKEN>"))
+            .finish();
+        format!(
+            r#"<section class="card warn">
+    <h2>Query-token URL (opt-in)</h2>
+    <p>Query-string tokens are enabled on this server. They can leak through proxy logs, shell history, and browser history.</p>
+    <div class="row"><code id="query-endpoint">{}?{}</code><button data-copy="query-endpoint">Copy URL</button></div>
+    <button data-copy="query-json">Copy JSON</button>
+    <pre id="query-json">{}</pre>
+  </section>"#,
+            html_escape(&endpoint),
+            html_escape(&encoded),
+            html_escape(&json),
+        )
+    });
+
+    let token_literal = serde_json::to_string(actual_token.unwrap_or(""))
+        .unwrap_or_else(|_| "\"\"".to_owned())
+        .replace('<', "\\u003c");
+    let html = SETUP_TEMPLATE
+        .replace("__ENDPOINT__", &html_escape(&endpoint))
+        .replace("__TOKEN_STATUS__", &html_escape(token_status))
+        .replace("__CONFIGURED_LISTEN__", &html_escape(&configured_listen.to_string()))
+        .replace("__TOKEN_LITERAL__", &token_literal)
+        .replace("__QUERY_SECTION__", &query_section)
+        .replace("__HEADER_JSON__", &html_escape(&header_json));
+    let mut response = Html(html).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
 }
 
 /// Build the HTTP app: `/mcp` behind bearer auth, `/healthz` open.
@@ -511,12 +829,26 @@ pub fn app(options: &ServeOptions, cancel: CancellationToken) -> std::io::Result
         Arc::new(LocalSessionManager::default()),
         mcp_config,
     );
-    let tokens = TokenStore::new(config::tokens_path(&options.home));
+    if options.allow_query_token {
+        tracing::warn!(
+            "query-string bearer tokens are enabled; URLs containing them may leak through logs and history"
+        );
+    }
+    let auth = AuthState {
+        tokens: TokenStore::new(config::tokens_path(&options.home)),
+        allow_query_token: options.allow_query_token,
+        home: options.home.clone(),
+    };
     let protected = axum::Router::new()
         .nest_service("/mcp", mcp)
-        .layer(middleware::from_fn_with_state(tokens, require_token));
+        .layer(middleware::from_fn_with_state(auth.clone(), require_token));
+    let setup = axum::Router::new()
+        .route("/setup", get(setup_page))
+        .route("/setup/settings", post(save_settings))
+        .with_state(auth);
     Ok(axum::Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .merge(setup)
         .merge(protected))
 }
 

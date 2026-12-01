@@ -14,29 +14,42 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ROOT = __EGO_BRIDGE_MIRROR_ROOT__;
 const SCRIPT_MODULE = __EGO_BRIDGE_SCRIPT_MODULE__;
 const KEY = Symbol.for("ego-bridge.fs");
+const NORMALIZED_ROOT = ROOT.replaceAll("\\", "/");
+const normalizeHost = (p) => p.replaceAll("\\", "/");
 
-const isMirrored = (p) => p === ROOT || p.startsWith(ROOT + "/");
+const isMirrored = (p) => {
+  const normalized = normalizeHost(p);
+  return normalized === NORMALIZED_ROOT || normalized.startsWith(NORMALIZED_ROOT + "/");
+};
 
 function toHost(p) {
   if (typeof p === "string") {
     if (!p.startsWith("/") || isMirrored(p)) return p;
-    return ROOT + nodePath.posix.normalize(p);
+    return NORMALIZED_ROOT + nodePath.posix.normalize(p);
   }
-  if (p instanceof URL && p.protocol === "file:") return pathToFileURL(toHost(fileURLToPath(p)));
+  if (p instanceof URL && p.protocol === "file:") {
+    if (p.hostname && p.hostname !== "localhost") return p;
+    const pathname = decodeURIComponent(p.pathname);
+    if (/^\/[A-Za-z]:\//.test(pathname)) return p;
+    return pathToFileURL(toHost(pathname));
+  }
   return p;
 }
 
 function toCaller(p) {
   if (typeof p !== "string") return p;
-  if (p === ROOT) return "/";
-  return p.startsWith(ROOT + "/") ? p.slice(ROOT.length) : p;
+  const normalized = normalizeHost(p);
+  if (normalized === NORMALIZED_ROOT) return "/";
+  return normalized.startsWith(NORMALIZED_ROOT + "/") ? normalized.slice(NORMALIZED_ROOT.length) : p;
 }
 
 function callerError(err) {
   if (err instanceof Error) {
     if (typeof err.path === "string") err.path = toCaller(err.path);
     if (typeof err.dest === "string") err.dest = toCaller(err.dest);
-    if (typeof err.message === "string") err.message = err.message.replaceAll(ROOT, "");
+    if (typeof err.message === "string") {
+      err.message = err.message.replaceAll(ROOT, "").replaceAll(NORMALIZED_ROOT, "");
+    }
   }
   return err;
 }

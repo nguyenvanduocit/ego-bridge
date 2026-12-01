@@ -30,6 +30,7 @@ struct Bridge {
     url: String,
     token: String,
     cancel: CancellationToken,
+    home: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -48,15 +49,24 @@ fn write_fake_ego_browser(dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 async fn start_bridge(default_timeout: Duration) -> Result<Bridge, Box<dyn std::error::Error>> {
+    start_bridge_with_query_token(default_timeout, false).await
+}
+
+async fn start_bridge_with_query_token(
+    default_timeout: Duration,
+    allow_query_token: bool,
+) -> Result<Bridge, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("host");
     let ego_browser = write_fake_ego_browser(dir.path())?;
     let token = TokenStore::new(home.join("tokens.json")).add("test-client")?;
+    let bridge_home = home.clone();
     let options = ServeOptions {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         home,
         ego_browser,
         allowed_hosts: Vec::new(),
+        allow_query_token,
         max_concurrent_runs: 2,
         default_timeout,
         max_timeout: default_timeout,
@@ -78,6 +88,7 @@ async fn start_bridge(default_timeout: Duration) -> Result<Bridge, Box<dyn std::
         url: format!("http://{addr}/mcp"),
         token,
         cancel,
+        home: bridge_home,
         _dir: dir,
     })
 }
@@ -154,6 +165,129 @@ async fn mcp_endpoint_requires_a_valid_token() -> TestResult {
 }
 
 #[tokio::test]
+async fn query_tokens_are_opt_in_and_fail_closed() -> TestResult {
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+    let http = reqwest::Client::new();
+
+    let closed = start_bridge(Duration::from_secs(30)).await?;
+    let closed_url = format!("{}?token={}", closed.url, closed.token);
+    let response = http
+        .post(&closed_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(init)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401, "query token must be off by default");
+
+    let open = start_bridge_with_query_token(Duration::from_secs(30), true).await?;
+    let open_url = format!("{}?token={}", open.url, open.token);
+    let response = http
+        .post(&open_url)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(init)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+
+    let duplicate = format!("{}?token={}&token={}", open.url, open.token, open.token);
+    let response = http
+        .post(&duplicate)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(init)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401, "ambiguous query tokens must fail");
+
+    let response = http
+        .post(&open_url)
+        .header("authorization", "Bearer invalid")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(init)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        401,
+        "an invalid header must not fall back to a valid query token"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_page_shows_url_json_and_only_opt_in_query_tokens() -> TestResult {
+    let http = reqwest::Client::new();
+
+    let closed = start_bridge(Duration::from_secs(30)).await?;
+    let setup_url = closed.url.replace("/mcp", "/setup");
+    let response = http.get(&setup_url).send().await?;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body = response.text().await?;
+    assert!(body.contains("/mcp"));
+    assert!(body.contains("Authorization"));
+    assert!(body.contains("&lt;TOKEN&gt;"));
+    assert!(!body.contains("Query-token URL"));
+
+    let open = start_bridge_with_query_token(Duration::from_secs(30), true).await?;
+    let setup_url = format!(
+        "{}?token={}",
+        open.url.replace("/mcp", "/setup"),
+        open.token
+    );
+    let body = http.get(&setup_url).send().await?.text().await?;
+    assert!(body.contains("Query-token URL (opt-in)"));
+    assert!(body.contains(&open.token));
+    assert!(body.contains("?token="));
+    Ok(())
+}
+
+#[tokio::test]
+async fn setup_settings_require_auth_and_persist() -> TestResult {
+    let bridge = start_bridge(Duration::from_secs(30)).await?;
+    let url = bridge.url.replace("/mcp", "/setup/settings");
+    let http = reqwest::Client::new();
+
+    let response = http
+        .post(&url)
+        .json(&serde_json::json!({ "listen": "0.0.0.0:9876" }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 401);
+
+    let response = http
+        .post(&url)
+        .header("authorization", format!("Bearer {}", bridge.token))
+        .json(&serde_json::json!({ "listen": "0.0.0.0:9876" }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let saved = ego_bridge::config::load_settings(&bridge.home)?;
+    assert_eq!(saved.listen.to_string(), "0.0.0.0:9876");
+    let setup = bridge.url.replace("/mcp", "/setup");
+    let body = http.get(&setup).send().await?.text().await?;
+    assert!(body.contains("0.0.0.0:9876"));
+
+    let response = http
+        .post(&url)
+        .header("authorization", format!("Bearer {}", bridge.token))
+        .json(&serde_json::json!({ "listen": "127.0.0.1:0" }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 400);
+    Ok(())
+}
+
+#[tokio::test]
 async fn simple_commands_keep_ego_browser_streams() -> TestResult {
     let bridge = start_bridge(Duration::from_secs(30)).await?;
     let version = client(&bridge, &bridge.token, &["--version"], None).await?;
@@ -213,6 +347,7 @@ const fs = await import("node:fs/promises");
 real.renameSync("{input}", "{hidden}");
 try {{
   const text = await fs.readFile("{input}", "utf8");
+  const viaUrl = await fs.readFile(new URL("file://{input}"), "utf8");
   await fs.mkdir("{out_dir}/nested", {{ recursive: true }});
   await fs.writeFile("{output}", text.toUpperCase());
   const realpath = await fs.realpath("{output}");
@@ -220,6 +355,7 @@ try {{
   try {{ await fs.readFile("{out_dir}/missing.txt"); }} catch (err) {{ missing = err.path; }}
   console.log(JSON.stringify({{
     text,
+    viaUrl,
     realpath,
     missing,
     directOnHost: real.existsSync("{output}"),
@@ -237,6 +373,7 @@ try {{
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     let report: serde_json::Value = serde_json::from_str(run.stdout.trim())?;
     assert_eq!(report["text"], "hello from the client");
+    assert_eq!(report["viaUrl"], "hello from the client");
     assert_eq!(report["realpath"], output.to_string_lossy().as_ref());
     assert_eq!(
         report["missing"],
